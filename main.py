@@ -1,8 +1,8 @@
 """Run the pinned upstream core with existing repository settings and local AI."""
 
 import argparse
-from datetime import datetime
-from pathlib import Path
+from datetime import date, datetime
+import re
 import os
 import sys
 import tempfile
@@ -77,28 +77,177 @@ def fetch_corpus(executor, *, sleep=time.sleep):
             sleep(15 * (attempt + 1))
 
 
-def check_runtime(executor, client, corpus, delivery_date):
-    """Exercise fresh Zotero, RSS, embeddings, local AI and HTML; never SMTP."""
+
+class ListingError(RuntimeError):
+    pass
+
+
+_last_download = 0.0
+
+
+def pace():
+    global _last_download
+    time.sleep(max(0.0, 15.2 - (time.monotonic() - _last_download)))
+    _last_download = time.monotonic()
+
+
+def fetch_page(url):
+    import requests
+    pace()
+    response = requests.get(url, timeout=(12, 40), allow_redirects=False,
+                            headers={"User-Agent": "zotero-arxiv-daily/1.1 (github.com/physzzy/zotero-arxiv-daily)"})
+    if response.status_code != 200:
+        raise ListingError(f"arXiv HTTP {response.status_code}")
+    return response.content.decode("utf-8")
+
+
+def parse_listing(body, day, *, latest=False):
+    """Trust a complete announcement for the requested calendar day only."""
+    from lxml import html
+    from zotero_arxiv_daily.protocol import Paper
+
+    doc = html.fromstring(body)
+    def clean(node):
+        return " ".join(node.text_content().split())
+
+    heading = doc.xpath("//h3[starts-with(normalize-space(.),'Showing new listings for')]") if latest else doc.xpath("//h1")
+    fmt = "%A, %d %B %Y" if latest else "%a, %d %b %Y"
+    marker = "Showing new listings for " if latest else " on "
+    title = clean(heading[0]) if heading else ""
+    if not latest and not title.startswith("Catchup results for "):
+        raise ListingError("No dated announcement")
+    if marker not in title or datetime.strptime(title.rsplit(marker, 1)[1], fmt).date() != day:
+        raise ListingError("Wrong announcement date")
+    totals = re.findall(r"Total of (\d+) entr(?:y|ies)\b", clean(doc))
+    if not totals or len(set(totals)) != 1:
+        raise ListingError("Missing or inconsistent total")
+    entries = doc.xpath("//dl[@id='articles']/dt")
+    if len(entries) != int(totals[0]):
+        raise ListingError("Incomplete announcement page")
+    if not entries:
+        if latest or "No updates for " not in clean(doc):
+            raise ListingError("Unconfirmed empty page")
+        return {}, 0
+
+    papers = {}
+    section = None
+    expected = seen = 0
+    for node in doc.xpath("//dl[@id='articles']/*[self::h3 or self::dt]"):
+        if node.tag == "h3":
+            if seen != expected:
+                raise ListingError("Short announcement section")
+            m = re.fullmatch(r"(New|Cross|Replacement) submissions? \(showing (\d+) of (\d+) entr(?:y|ies)\s*\)", clean(node))
+            if not m or m[2] != m[3]:
+                raise ListingError("Unknown or paginated announcement")
+            section, expected, seen = m[1], int(m[2]), 0
+            continue
+        if section is None:
+            raise ListingError("Missing announcement section")
+        seen += 1
+        if section != "New":
+            continue
+        href = node.xpath(".//a[@title='Abstract']/@href")[0]
+        if not re.fullmatch(r"/abs/\d{4}\.\d{4,5}(?:v\d+)?", href):
+            raise ListingError("Invalid article link")
+        pid = re.sub(r"v\d+$", "", href[5:])
+        meta = node.xpath("following-sibling::*[1][self::dd]")[0]
+        title = clean(meta.xpath(".//div[contains(@class,'list-title')]")[0]).removeprefix("Title:").strip()
+        authors = [clean(x) for x in meta.xpath(".//div[contains(@class,'list-authors')]//a") if clean(x)]
+        abstract = clean(meta.xpath(".//p[contains(@class,'mathjax')]")[0])
+        if not title or not abstract or not authors or pid in papers:
+            raise ListingError("Incomplete or duplicate article")
+        papers[pid] = Paper(source="arxiv", title=title, authors=authors, abstract=abstract,
+                            url=f"https://arxiv.org/abs/{pid}", pdf_url=f"https://arxiv.org/pdf/{pid}")
+    if seen != expected:
+        raise ListingError("Short final section")
+    return papers, len(entries)
+
+
+def daily_papers(config, day, *, audit=False, get=fetch_page, wait=time.sleep):
+    categories = list(dict.fromkeys(x.strip() for x in config.source.arxiv.category))
+    if not categories or any(not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)?", x) for x in categories):
+        raise ListingError("Invalid arXiv category configuration")
+    articles = {}
+    sources = set()
+    for category in categories:
+        dated = f"https://arxiv.org/catchup/{category}/{day}?abs=True"
+        latest = f"https://arxiv.org/list/{category}/new"
+        choices = [(dated, False), (latest, True), (dated, False), (latest, True), (dated, False)]
+        if audit:
+            choices = [(dated, False)] * 3
+        for attempt, (url, live) in enumerate(choices):
+            if attempt:
+                wait(([15, 35] if audit else [15, 90, 240, 480])[attempt - 1])
+            try:
+                found, total = parse_listing(get(url), day, latest=live)
+                if not total and day.weekday() < 5 and not audit and attempt < len(choices) - 1:
+                    raise ListingError("Waiting for weekday announcement")
+                if not total and day.weekday() < 5 and not audit:
+                    # Confirm an actual non-publication day against unrelated subjects.
+                    for control in ("astro-ph", "hep-th"):
+                        _, n = parse_listing(get(f"https://arxiv.org/catchup/{control}/{day}?abs=True"), day)
+                        if n:
+                            raise ListingError("Unexpected empty weekday listing")
+                articles.update(found)
+                sources.add("list" if live else "catchup")
+                break
+            except Exception as exc:
+                print(f"ANNOUNCEMENT {day} attempt={attempt+1} error={type(exc).__name__}", flush=True)
+        else:
+            raise ListingError("Could not verify a complete dated announcement") from None
+    print(f"ANNOUNCEMENT {day} sources={'+'.join(sorted(sources))} new={len(articles)}", flush=True)
+    return list(articles.values()), "+".join(sorted(sources))
+
+
+def enrich(paper):
+    from zotero_arxiv_daily.retriever.arxiv_retriever import (
+        _run_with_hard_timeout, _extract_text_from_html_worker, _extract_text_from_pdf_worker,
+    )
+    for label, fn, url in [
+        ("HTML", _extract_text_from_html_worker, paper.url.replace("/abs/", "/html/")),
+        ("PDF", _extract_text_from_pdf_worker, paper.pdf_url),
+    ]:
+        pace()
+        try:
+            paper.full_text = _run_with_hard_timeout(fn, (url,), timeout=75, operation=label,
+                                                    paper_title=paper.title)
+        except Exception:
+            paper.full_text = None
+        if paper.full_text:
+            break
+
+
+def check_runtime(executor, client, corpus, day, audit_days):
+    """No SMTP. Exercise the exact daily parser, ranking and local model."""
     from zotero_arxiv_daily.protocol import Paper
     from zotero_arxiv_daily.construct_email import render_email
 
-    prior_smtp_accepted = already_sent(delivery_date)
-    raw = executor.retrievers["arxiv"]._retrieve_raw_papers()
-    paper = Paper(source="arxiv", title="Local model compatibility check",
-                  authors=["Test Author"], abstract="We study electron transport in a two-dimensional tight-binding model and find an edge-localized conducting mode.",
-                  full_text="Test Author, Department of Physics, Test University. We study a tight-binding model of electron transport.",
-                  url="https://example.org/local-model-check", pdf_url="https://example.org/local-model-check.pdf")
-    paper = executor.reranker.rerank([paper], corpus)[0]
+    prior = already_sent(day.isoformat())
+    papers, source = daily_papers(executor.config, day)
+    if papers:
+        paper = executor.reranker.rerank(papers, corpus)[0]
+        enrich(paper)
+    else:
+        paper = Paper(source="arxiv", title="Local model compatibility check",
+                      authors=["Test Author"], abstract="We find an edge state in a tight-binding model.",
+                      url="https://example.org/local-model-check", pdf_url="https://example.org/local-model-check.pdf")
+        paper = executor.reranker.rerank([paper], corpus)[0]
+    if not paper.full_text:
+        paper.full_text = "Compatibility test, Department of Physics. " + paper.abstract
     paper.generate_tldr(client, executor.config.llm)
     paper.generate_affiliations(client, executor.config.llm)
     if client.calls < 2 or client.failures or paper.tldr == paper.abstract:
         raise RuntimeError("Local AI compatibility check failed")
     if not paper.tldr or "TLDR:" not in render_email([paper]):
         raise RuntimeError("HTML compatibility check failed")
-    return receipt("dry_run_ok", delivery_date=delivery_date, count=1,
-                   zotero_count=len(corpus), rss_paper_count=len(raw), local_ai_calls=client.calls,
-                   upstream_revision=UPSTREAM_REVISION, smtp_attempted=False,
-                   prior_smtp_accepted=prior_smtp_accepted)
+    counts = {day.isoformat(): len(papers)}
+    for other in audit_days:
+        if other != day:
+            counts[other.isoformat()] = len(daily_papers(executor.config, other, audit=True)[0])
+    return receipt("dry_run_ok", delivery_date=day.isoformat(), count=1,
+                   zotero_count=len(corpus), announcement_count=len(papers), source=source,
+                   daily_counts=counts, local_ai_calls=client.calls, upstream_revision=UPSTREAM_REVISION,
+                   smtp_attempted=False, prior_smtp_accepted=prior)
 
 
 def run(check=False):
@@ -108,8 +257,16 @@ def run(check=False):
 
     logger.remove()
     logger.add(sys.stdout, level="INFO", backtrace=False, diagnose=False)
-    delivery_date = os.environ.get("DELIVERY_DATE") or datetime.now(BEIJING).date().isoformat()
-    if delivery_date != datetime.now(BEIJING).date().isoformat():
+    day = datetime.now(BEIJING).date()
+    delivery_date = day.isoformat()
+    requested = os.environ.get("DELIVERY_DATE") or delivery_date
+    # Only --check may compare past dates, without entering any mail path.
+    audit_days = []
+    if check:
+        audit_days = list(dict.fromkeys(date.fromisoformat(s.strip()) for s in requested.split(",")))
+        if len(audit_days) > 24 or any(not 0 <= (day - d).days <= 60 for d in audit_days):
+            raise ValueError("Check at most 24 dates from the last 60 days")
+    elif requested != delivery_date:
         raise ValueError("Only the current Beijing date is supported; historical sending is disabled")
     if not check and already_sent(delivery_date):
         return receipt("already_sent", delivery_date=delivery_date)
@@ -120,18 +277,22 @@ def run(check=False):
     logger.info("Upstream revision: {}; free local Qwen summaries", UPSTREAM_REVISION)
     corpus = fetch_corpus(executor)
     if check:
-        return check_runtime(executor, client, corpus, delivery_date)
-    papers = executor.retrievers["arxiv"].retrieve_papers()
+        return check_runtime(executor, client, corpus, day, audit_days)
+    papers, source = daily_papers(config, day)
     if not papers and not config.executor.send_empty:
-        return receipt("no_papers", delivery_date=delivery_date, zotero_count=len(corpus))
+        return receipt("no_papers", delivery_date=delivery_date, zotero_count=len(corpus),
+                       confirmed_empty=True, announcement_date=delivery_date, source=source, smtp_attempted=False)
     if papers:
         papers = executor.reranker.rerank(papers, corpus)[:config.executor.max_paper_num]
         for index, paper in enumerate(papers, 1):
+            enrich(paper)
             paper.generate_tldr(client, config.llm)
             paper.generate_affiliations(client, config.llm)
             logger.info("AI summary {}/{} complete", index, len(papers))
-        if client.failures:
+        if client.failures or any(not p.tldr or p.tldr == p.abstract for p in papers):
             raise RuntimeError("Local model failed; digest was not sent")
+    if datetime.now(BEIJING).date() != day:
+        raise RuntimeError("Delivery date changed during processing")
     return send_email(config, render_email(papers), delivery_date=delivery_date, count=len(papers))
 
 
@@ -144,5 +305,5 @@ if __name__ == "__main__":
         run(check=args.check)
     except Exception as exc:
         receipt("failed", delivery_date=datetime.now(BEIJING).date().isoformat(), error_type=type(exc).__name__)
-        print(f"Digest failed: {exc}", file=sys.stderr)
+        print(f"Digest failed: {type(exc).__name__}", file=sys.stderr)
         sys.exit(1)
