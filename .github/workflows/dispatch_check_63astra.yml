@@ -1,7 +1,7 @@
 name: Check daily arXiv dispatch
 on:
   schedule:
-    - cron: '43 7 * * *'  # 15:43 Beijing, after the Mac Studio catch-up period
+    - cron: '43 10 * * *'  # 18:43 Beijing, after the Mac Studio catch-up period
   workflow_dispatch: {}  # observation only
 
 permissions:
@@ -41,7 +41,7 @@ jobs:
                   return json.load(r)
 
           def inspect():
-              if now.time() < time(15, 30):
+              if now.time() < time(18, 30):
                   return 'early'
               try:
                   state = read('')['state']
