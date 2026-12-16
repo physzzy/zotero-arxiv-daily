@@ -1,4 +1,5 @@
 name: Send emails daily
+run-name: ${{ (inputs.mode == 'afternoon' || inputs.mode == 'send_now' || github.event_name == 'schedule') && 'arXiv daily delivery' || 'arXiv check (no email)' }}
 
 on:
   workflow_call:
