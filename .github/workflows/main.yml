@@ -26,8 +26,8 @@ on:
         type: string
         required: false
 
-# Mac Studio dispatches afternoon mode at 13:17 Beijing each day.
-# Ready digests wait until 15:00 Beijing before SMTP delivery.
+# Mac Studio dispatches afternoon mode at 16:17 Beijing each day.
+# Deliver when ready. The 15:00 minimum only affects earlier afternoon runs.
 
 permissions:
   contents: read
