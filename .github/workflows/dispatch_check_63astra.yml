@@ -1,0 +1,133 @@
+name: Check daily arXiv dispatch
+on:
+  schedule:
+    - cron: '43 7 * * *'  # 15:43 Beijing, after the Mac Studio catch-up period
+  workflow_dispatch: {}  # observation only
+
+permissions:
+  actions: read
+
+concurrency:
+  group: arxiv-dispatch-check
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Look for a production delivery, excluding checks
+        id: daily
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, time, timezone
+          from urllib.parse import urlencode
+          from zoneinfo import ZoneInfo
+
+          env = os.environ
+          base = f"https://api.github.com/repos/{env['GITHUB_REPOSITORY']}/actions/workflows/main.yml"
+          now = datetime.now(ZoneInfo('Asia/Shanghai'))
+          def read(path):
+              req = urllib.request.Request(base + path, headers={'Accept': 'application/vnd.github+json'})
+              req.add_unredirected_header('Authorization', 'Bearer ' + env['GH_TOKEN'])
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  return json.load(r)
+
+          def inspect():
+              if now.time() < time(15, 30):
+                  return 'early'
+              try:
+                  state = read('')['state']
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return 'missing'
+                  raise
+              start = datetime.combine(now.date(), time(0), tzinfo=now.tzinfo)
+              query = urlencode({'branch': 'main', 'created': '>=' + start.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'per_page': 100})
+              data = read('/runs?' + query)
+              for run in data['workflow_runs']:
+                  if run['display_title'] == 'arXiv daily delivery' and run['event'] in ('schedule', 'workflow_dispatch'):
+                      return 'cancelled' if run['conclusion'] == 'cancelled' else 'started'
+              if len(data['workflow_runs']) != data['total_count']:
+                  raise ValueError('Incomplete list of runs')
+              return 'absent' if state == 'active' else 'disabled'
+
+          reason = inspect()
+          print('DISPATCH_CHECK', now.date(), reason)
+          with open(env['GITHUB_OUTPUT'], 'a') as fp:
+              print('reason=' + reason, file=fp)
+              print('date=' + now.date().isoformat(), file=fp)
+          PY
+
+      - name: Notify the daily recipient once if production did not start
+        if: ${{ github.event_name == 'schedule' && github.run_attempt == '1' && contains(fromJSON('["disabled","absent","cancelled","missing"]'), steps.daily.outputs.reason) }}
+        env:
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SENDER: ${{ secrets.SENDER }}
+          RECEIVER: ${{ secrets.RECEIVER }}
+          SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
+          DELIVERY_DATE: ${{ steps.daily.outputs.date }}
+          REASON: ${{ steps.daily.outputs.reason }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import smtplib
+          import ssl
+          from datetime import datetime
+          from email.message import EmailMessage
+          from email.utils import format_datetime, make_msgid
+          from zoneinfo import ZoneInfo
+
+          env = os.environ
+          now = datetime.now(ZoneInfo('Asia/Shanghai'))
+          day = env['DELIVERY_DATE']
+          cause = {
+              'disabled': '日报工作流已被停用',
+              'missing': '找不到日报工作流',
+              'absent': '未找到正式日报的启动记录',
+              'cancelled': '日报任务已取消',
+          }[env['REASON']]
+          url = f"https://github.com/{env['GITHUB_REPOSITORY']}/actions/workflows/main.yml"
+          sender, recipient = env['SENDER'], env['RECEIVER']
+          msg = EmailMessage()
+          msg['From'], msg['To'] = sender, recipient
+          msg['Date'] = format_datetime(now)
+          msg['Message-ID'] = make_msgid()
+          msg['Subject'] = f'【arXiv 日报异常】{day} · {cause}'
+          msg.set_content(
+              f'北京时间 {now:%Y-%m-%d %H:%M}，{cause}。\n\n'
+              f'请检查 Mac Studio 的定时器和 GitHub 运行记录。\n{url}\n'
+              '这封提醒没有补发日报。手动补发前请先核对收件箱。\n'
+          )
+          server = None
+          try:
+              host, port = env['SMTP_SERVER'], int(env['SMTP_PORT'])
+              ctx = ssl.create_default_context()
+              if port == 465:
+                  server = smtplib.SMTP_SSL(host, port, timeout=35, context=ctx)
+              else:
+                  server = smtplib.SMTP(host, port, timeout=35)
+                  server.ehlo()
+                  server.starttls(context=ctx)
+                  server.ehlo()
+              server.login(sender, env['SENDER_PASSWORD'])
+              if server.send_message(msg, sender, [recipient]):
+                  raise RuntimeError('Recipient refused')
+              print('ALERT_RECEIPT smtp_accepted', flush=True)
+          except Exception as exc:
+              raise SystemExit('Alert not confirmed: ' + type(exc).__name__) from None
+          finally:
+              if server is not None:
+                  try:
+                      server.quit()
+                  except Exception:
+                      pass
+          PY
