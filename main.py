@@ -163,36 +163,87 @@ def parse_listing(body, day, *, latest=False):
     return papers, len(entries)
 
 
+def parse_rss(body, day, category):
+    """Fallback only. A dated, nonempty official feed can supply new papers."""
+    from email.utils import parsedate_to_datetime
+    from lxml import etree
+    from zotero_arxiv_daily.protocol import Paper
+
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=False)
+    root = etree.fromstring(body.encode("utf-8"), parser)
+    channel = root.find("channel")
+    if root.tag != "rss" or channel is None or root.getroottree().docinfo.doctype:
+        raise ListingError("Invalid RSS document")
+    if channel.findtext("title") != f"{category} updates on arXiv.org":
+        raise ListingError("Unexpected RSS category")
+    if parsedate_to_datetime(channel.findtext("pubDate", "")).date() != day:
+        raise ListingError("Wrong RSS date")
+    papers = {}
+    items = channel.findall("item")
+    for item in items:
+        if parsedate_to_datetime(item.findtext("pubDate", "")).date() != day:
+            raise ListingError("Mixed RSS dates")
+        kind = item.findtext("{http://arxiv.org/schemas/atom}announce_type")
+        if kind in {"cross", "replace", "replace-cross"}:
+            continue
+        if kind != "new" or item.findtext("category") != category:
+            raise ListingError("Unexpected RSS submission type")
+        match = re.fullmatch(r"https?://arxiv\.org/abs/(\d{4}\.\d{4,5})(?:v\d+)?", item.findtext("link", ""))
+        if not match:
+            raise ListingError("Invalid RSS link")
+        pid = match[1]
+        desc = item.findtext("description", "").strip()
+        parts = re.fullmatch(r"arXiv:" + re.escape(pid) + r"(?:v\d+)?\s+Announce Type:\s*new\s+Abstract:\s*(.+)", desc, re.S)
+        title = " ".join(item.findtext("title", "").split())
+        authors = [a.strip() for a in item.findtext("{http://purl.org/dc/elements/1.1/}creator", "").split(",") if a.strip()]
+        abstract = " ".join(parts[1].split()) if parts else ""
+        if not title or not abstract or not authors or pid in papers:
+            raise ListingError("Incomplete or duplicate RSS paper")
+        papers[pid] = Paper(source="arxiv", title=title, authors=authors, abstract=abstract,
+                            url=f"https://arxiv.org/abs/{pid}", pdf_url=f"https://arxiv.org/pdf/{pid}")
+    if not papers:
+        raise ListingError("RSS cannot confirm an empty day")
+    return papers, len(items)
+
+
 def daily_papers(config, day, *, audit=False, get=fetch_page, wait=time.sleep):
     categories = list(dict.fromkeys(x.strip() for x in config.source.arxiv.category))
     if not categories or any(not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)?", x) for x in categories):
         raise ListingError("Invalid arXiv category configuration")
     articles = {}
     sources = set()
-    for category in categories:
-        dated = f"https://arxiv.org/catchup/{category}/{day}?abs=True"
-        latest = f"https://arxiv.org/list/{category}/new"
-        choices = [(dated, False), (latest, True), (dated, False), (latest, True), (dated, False)]
+    for index, category in enumerate(categories, 1):
+        urls = {"catchup": f"https://arxiv.org/catchup/{category}/{day}?abs=True",
+                "list": f"https://arxiv.org/list/{category}/new",
+                "rss": f"https://rss.arxiv.org/rss/{category}"}
+        plan = [("catchup", 0), ("list", 15), ("rss", 15), ("catchup", 90),
+                ("list", 180), ("rss", 240), ("catchup", 300)]
         if audit:
-            choices = [(dated, False)] * 3
-        for attempt, (url, live) in enumerate(choices):
-            if attempt:
-                wait(([15, 35] if audit else [15, 90, 240, 480])[attempt - 1])
+            plan = [("catchup", 0), ("catchup", 15), ("catchup", 35)]
+        for attempt, (source, delay) in enumerate(plan, 1):
+            if delay:
+                wait(delay)
+            label = f"ANNOUNCEMENT {day} category={index}/{len(categories)} source={source} attempt={attempt}"
             try:
-                found, total = parse_listing(get(url), day, latest=live)
-                if not total and day.weekday() < 5 and not audit and attempt < len(choices) - 1:
-                    raise ListingError("Waiting for weekday announcement")
+                body = get(urls[source])
+                if source == "rss":
+                    found, total = parse_rss(body, day, category)
+                else:
+                    found, total = parse_listing(body, day, latest=source == "list")
                 if not total and day.weekday() < 5 and not audit:
-                    # Confirm an actual non-publication day against unrelated subjects.
+                    if attempt < len(plan):
+                        raise ListingError("Waiting for weekday announcement")
                     for control in ("astro-ph", "hep-th"):
                         _, n = parse_listing(get(f"https://arxiv.org/catchup/{control}/{day}?abs=True"), day)
                         if n:
                             raise ListingError("Unexpected empty weekday listing")
                 articles.update(found)
-                sources.add("list" if live else "catchup")
+                sources.add(source)
+                print(f"{label} entries={total} new={len(found)}", flush=True)
                 break
             except Exception as exc:
-                print(f"ANNOUNCEMENT {day} attempt={attempt+1} error={type(exc).__name__}", flush=True)
+                detail = str(exc) if isinstance(exc, ListingError) else type(exc).__name__
+                print(f"{label} error={detail}", flush=True)
         else:
             raise ListingError("Could not verify a complete dated announcement") from None
     print(f"ANNOUNCEMENT {day} sources={'+'.join(sorted(sources))} new={len(articles)}", flush=True)
