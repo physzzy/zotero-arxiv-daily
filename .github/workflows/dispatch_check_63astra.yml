@@ -27,43 +27,63 @@ jobs:
           import os
           import urllib.error
           import urllib.request
-          from datetime import datetime, time, timezone
+          from datetime import datetime, time, timedelta, timezone
           from urllib.parse import urlencode
           from zoneinfo import ZoneInfo
 
           env = os.environ
           base = f"https://api.github.com/repos/{env['GITHUB_REPOSITORY']}/actions/workflows/main.yml"
           now = datetime.now(ZoneInfo('Asia/Shanghai'))
+
+          def check_date(at):
+              # GitHub may start the 18:43 Beijing check after midnight.
+              # Inspect the most recent scheduled date that is already due.
+              day = at.date()
+              if at.time() < time(18, 43):
+                  day -= timedelta(days=1)
+              return day
+
           def read(path):
               req = urllib.request.Request(base + path, headers={'Accept': 'application/vnd.github+json'})
               req.add_unredirected_header('Authorization', 'Bearer ' + env['GH_TOKEN'])
               with urllib.request.urlopen(req, timeout=25) as r:
                   return json.load(r)
 
-          def inspect():
-              if now.time() < time(18, 30):
-                  return 'early'
+          def inspect(day):
               try:
                   state = read('')['state']
               except urllib.error.HTTPError as e:
                   if e.code == 404:
                       return 'missing'
                   raise
-              start = datetime.combine(now.date(), time(0), tzinfo=now.tzinfo)
-              query = urlencode({'branch': 'main', 'created': '>=' + start.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'per_page': 100})
+              start = datetime.combine(day, time.min, tzinfo=now.tzinfo).astimezone(timezone.utc)
+              end = start + timedelta(days=1) - timedelta(seconds=1)
+              created = f'{start:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}'
+              query = urlencode({'branch': 'main', 'created': created, 'per_page': 100})
               data = read('/runs?' + query)
+              cancelled = False
               for run in data['workflow_runs']:
-                  if run['display_title'] == 'arXiv daily delivery' and run['event'] in ('schedule', 'workflow_dispatch'):
-                      return 'cancelled' if run['conclusion'] == 'cancelled' else 'started'
+                  if run['display_title'] != 'arXiv daily delivery' or run['event'] not in ('schedule', 'workflow_dispatch'):
+                      continue
+                  stamp = datetime.fromisoformat(run['created_at'].replace('Z', '+00:00'))
+                  if stamp.astimezone(now.tzinfo).date() != day:
+                      continue
+                  if run['conclusion'] != 'cancelled':
+                      return 'started'
+                  cancelled = True
               if len(data['workflow_runs']) != data['total_count']:
                   raise ValueError('Incomplete list of runs')
+              if cancelled:
+                  return 'cancelled'
               return 'absent' if state == 'active' else 'disabled'
 
-          reason = inspect()
-          print('DISPATCH_CHECK', now.date(), reason)
+          day = check_date(now)
+          reason = inspect(day)
+          print('DISPATCH_CHECK', day, reason)
+          print('CHECKED_AT', now.isoformat())
           with open(env['GITHUB_OUTPUT'], 'a') as fp:
               print('reason=' + reason, file=fp)
-              print('date=' + now.date().isoformat(), file=fp)
+              print('date=' + day.isoformat(), file=fp)
           PY
 
       - name: Notify the daily recipient once if production did not start
