@@ -86,15 +86,20 @@ def wait_until_delivery_time(delivery_date, *, now=None, sleep=time.sleep):
         sleep(delay)
 
 
-def send_email(config, html, *, delivery_date, count, smtp_factory=None, ssl_factory=None):
+def send_email(config, html, *, delivery_date, count, smtp_factory=None, ssl_factory=None,
+               missing=(), source=""):
     wait_until_delivery_time(delivery_date)
     message = EmailMessage()
     message["From"] = config.email.sender
     message["To"] = config.email.receiver
     message["Subject"] = f"Daily arXiv {delivery_date.replace('-', '/')}"
+    if missing:
+        message.replace_header("Subject", message["Subject"] + " · 部分分类暂无法核实")
+    elif not count:
+        message.replace_header("Subject", message["Subject"] + " · 今日无新论文")
     message["Date"] = format_datetime(datetime.now(BEIJING))
     message["Message-ID"] = make_msgid()
-    message.set_content("Your daily arXiv digest is included as HTML.")
+    message.set_content("今日无新论文" if not count and not missing else "Your daily arXiv digest is included as HTML.")
     message.add_alternative(html, subtype="html")
     smtp_factory = smtp_factory or smtplib.SMTP
     ssl_factory = ssl_factory or smtplib.SMTP_SSL
@@ -117,7 +122,8 @@ def send_email(config, html, *, delivery_date, count, smtp_factory=None, ssl_fac
         accepted = True
         # No resend after the server has acknowledged DATA, even if QUIT fails.
         result = receipt("smtp_accepted", delivery_date=delivery_date, count=count,
-                         message_id=message["Message-ID"])
+                         message_id=message["Message-ID"], source=source,
+                         unverified_categories=list(missing), confirmed_empty=not count and not missing)
         return result
     finally:
         if server is not None:
