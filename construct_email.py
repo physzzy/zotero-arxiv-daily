@@ -18,12 +18,12 @@ import zipfile
 BEIJING = ZoneInfo("Asia/Shanghai")
 
 
-def already_sent(delivery_date):
+def delivery_history(delivery_date):
     """Read earlier receipts under the existing Actions token; fail closed."""
     token = os.environ.get("GITHUB_TOKEN")
     repository = os.environ.get("GITHUB_REPOSITORY")
     if not token or not repository:
-        return False
+        return []
 
     class SafeRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -46,6 +46,7 @@ def already_sent(delivery_date):
             raise RuntimeError("Artifact exceeds receipt size limit")
         return data
 
+    history = []
     prefix = f"arxiv-delivery-{delivery_date}-"
     url = f"https://api.github.com/repos/{repository}/actions/artifacts?per_page=100"
     for artifact in json.loads(read(url, 2_000_000))["artifacts"]:
@@ -56,15 +57,43 @@ def already_sent(delivery_date):
             if info.file_size > 100_000:
                 raise RuntimeError("Invalid receipt size")
             prior = json.loads(archive.read(info))
-        if prior.get("status") == "smtp_accepted" and prior.get("date") == delivery_date:
-            return True
-    return False
+        if prior.get("date") != delivery_date:
+            raise RuntimeError("Receipt date mismatch")
+        if prior.get("status") in {"smtp_accepted", "pending_publication", "smtp_uncertain"}:
+            history.append(prior)
+    return history
+
+
+def already_sent(delivery_date):
+    return any(r["status"] == "smtp_accepted" for r in delivery_history(delivery_date))
+
+
+def delivery_state(history):
+    """An accepted empty bulletin blocks another empty, but not a correction."""
+    accepted = [r for r in history if r["status"] == "smtp_accepted"]
+    if any(r["status"] == "smtp_uncertain" for r in history):
+        raise RuntimeError("Review SMTP outcome before another attempt")
+    sent = set()
+    complete = False
+    for r in accepted:
+        n = r.get("paper_count")
+        ids = r.get("paper_ids", [])
+        if type(n) is not int or n < 0 or (not n and not r.get("confirmed_empty")):
+            raise RuntimeError("Unclear prior delivery")
+        if n and (not r.get("retry_needed") or len(set(ids)) != n):
+            complete = True
+        sent.update(ids)
+    return accepted, sent, complete
 
 
 def receipt(status, *, delivery_date, count=0, **details):
     result = dict(status=status, date=delivery_date, paper_count=count,
                   recorded_at=datetime.now(timezone.utc).isoformat(), **details)
     path = Path(os.environ.get("DELIVERY_RECEIPT", "_maintenance/delivery.json"))
+    if status == "failed" and path.is_file():
+        previous = json.loads(path.read_text())
+        if previous.get("status") in {"smtp_accepted", "smtp_uncertain"}:
+            return previous
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print("DELIVERY_RECEIPT " + json.dumps(result, ensure_ascii=False), flush=True)
@@ -87,12 +116,15 @@ def wait_until_delivery_time(delivery_date, *, now=None, sleep=time.sleep):
 
 
 def send_email(config, html, *, delivery_date, count, smtp_factory=None, ssl_factory=None,
-               missing=(), source=""):
+               missing=(), source="", paper_ids=(), correction=False, retry_needed=False,
+               category_counts=(), candidate_count=0, zotero_count=0):
     wait_until_delivery_time(delivery_date)
     message = EmailMessage()
     message["From"] = config.email.sender
     message["To"] = config.email.receiver
     message["Subject"] = f"Daily arXiv {delivery_date.replace('-', '/')}"
+    if count and correction:
+        message.replace_header("Subject", message["Subject"] + " · 补发")
     if missing:
         message.replace_header("Subject", message["Subject"] + " · 部分分类暂无法核实")
     elif not count:
@@ -116,14 +148,24 @@ def send_email(config, html, *, delivery_date, count, smtp_factory=None, ssl_fac
             server.starttls(context=context)
             server.ehlo()
         server.login(config.email.sender, config.email.sender_password)
-        refused = server.send_message(message, config.email.sender, [config.email.receiver])
+        receipt("smtp_uncertain", delivery_date=delivery_date, count=count,
+                message_id=message["Message-ID"])
+        try:
+            refused = server.send_message(message, config.email.sender, [config.email.receiver])
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
+            receipt("smtp_refused", delivery_date=delivery_date, count=count)
+            raise
         if refused:
+            receipt("smtp_refused", delivery_date=delivery_date, count=count)
             raise RuntimeError("SMTP refused the recipient")
         accepted = True
         # No resend after the server has acknowledged DATA, even if QUIT fails.
         result = receipt("smtp_accepted", delivery_date=delivery_date, count=count,
                          message_id=message["Message-ID"], source=source,
-                         unverified_categories=list(missing), confirmed_empty=not count and not missing)
+                         unverified_categories=list(missing), confirmed_empty=not count and not missing,
+                         paper_ids=list(paper_ids), correction=correction, retry_needed=retry_needed,
+                         category_counts=list(category_counts), candidate_count=candidate_count,
+                         zotero_count=zotero_count)
         return result
     finally:
         if server is not None:
