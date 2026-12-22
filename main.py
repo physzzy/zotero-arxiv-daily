@@ -6,6 +6,7 @@ import re
 import os
 import sys
 import tempfile
+import threading
 import time
 
 from construct_email import BEIJING, already_sent, receipt, send_email
@@ -39,7 +40,7 @@ def build_config(env=None):
                 "api_mode": "chat_completion", "generation_kwargs": {"model": "local-qwen", "max_tokens": 512},
                 "language": env.get("LANGUAGE") or "English"},
         "reranker": {"local": {"model": "avsolatorio/GIST-small-Embedding-v0", "encode_kwargs": {}}},
-        "executor": {"debug": False, "send_empty": (env.get("SEND_EMPTY") or "").lower() in {"true", "1", "yes", "y", "on"},
+        "executor": {"debug": False, "send_empty": True,
                      "max_paper_num": limit, "source": ["arxiv"], "reranker": "local"},
     })
 
@@ -83,12 +84,14 @@ class ListingError(RuntimeError):
 
 
 _last_download = 0.0
+_download_lock = threading.Lock()
 
 
 def pace():
     global _last_download
-    time.sleep(max(0.0, 15.2 - (time.monotonic() - _last_download)))
-    _last_download = time.monotonic()
+    with _download_lock:
+        time.sleep(max(0.0, 15.2 - (time.monotonic() - _last_download)))
+        _last_download = time.monotonic()
 
 
 def fetch_page(url):
@@ -206,48 +209,94 @@ def parse_rss(body, day, category):
     return papers, len(items)
 
 
-def daily_papers(config, day, *, audit=False, get=fetch_page, wait=time.sleep):
+def fetch_category(category, day, label, *, audit, get, wait):
+    """Only trust this category's dated listing. Failure is distinct from zero."""
+    urls = {"catchup": f"https://arxiv.org/catchup/{category}/{day}?abs=True",
+            "list": f"https://arxiv.org/list/{category}/new",
+            "rss": f"https://rss.arxiv.org/rss/{category}"}
+    sources = ("catchup",) * 3 if audit else ("catchup", "list", "rss")
+    empty = None
+    for attempt, source in enumerate(sources, 1):
+        if audit and attempt > 1:
+            wait(15 if attempt == 2 else 35)
+        prefix = f"{label} source={source} attempt={attempt}"
+        try:
+            body = get(urls[source])
+            if source == "rss":
+                found, total = parse_rss(body, day, category)
+            else:
+                found, total = parse_listing(body, day, latest=source == "list")
+            print(f"{prefix} entries={total} new={len(found)}", flush=True)
+            if found or audit:
+                return found, source
+            # Other subjects publishing today tells us nothing about this one.
+            empty = ({}, source)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, ListingError) else type(exc).__name__
+            print(f"{prefix} error={detail}", flush=True)
+    return empty if empty is not None else (None, None)
+
+
+def daily_papers(config, day, *, audit=False, get=fetch_page, wait=time.sleep,
+                 prepare=None, clock=time.monotonic):
     categories = list(dict.fromkeys(x.strip() for x in config.source.arxiv.category))
     if not categories or any(not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)?", x) for x in categories):
         raise ListingError("Invalid arXiv category configuration")
-    articles = {}
-    sources = set()
-    for index, category in enumerate(categories, 1):
-        urls = {"catchup": f"https://arxiv.org/catchup/{category}/{day}?abs=True",
-                "list": f"https://arxiv.org/list/{category}/new",
-                "rss": f"https://rss.arxiv.org/rss/{category}"}
-        plan = [("catchup", 0), ("list", 15), ("rss", 15), ("catchup", 90),
-                ("list", 180), ("rss", 240), ("catchup", 300)]
-        if audit:
-            plan = [("catchup", 0), ("catchup", 15), ("catchup", 35)]
-        for attempt, (source, delay) in enumerate(plan, 1):
-            if delay:
-                wait(delay)
-            label = f"ANNOUNCEMENT {day} category={index}/{len(categories)} source={source} attempt={attempt}"
-            try:
-                body = get(urls[source])
-                if source == "rss":
-                    found, total = parse_rss(body, day, category)
+    results = {}
+    pending = []
+
+    def fetch(index, cycle):
+        label = f"ANNOUNCEMENT {day} category={index}/{len(categories)} round={cycle}"
+        return fetch_category(categories[index - 1], day, label, audit=audit, get=get, wait=wait)
+
+    def merge():
+        unique = {}
+        for papers, _ in results.values():
+            for pid, paper in (papers or {}).items():
+                unique.setdefault(pid, paper)
+        return list(unique.values())
+
+    for i in range(1, len(categories) + 1):
+        results[i] = fetch(i, 1)
+        if not results[i][0] and prepare is not None and not audit:
+            pending.append((i, clock() + 3600))
+            print(f"RETRY_PENDING category={i} delay_seconds=3600", flush=True)
+
+    if pending:
+        # Retry in the background while the main thread works on available papers.
+        from concurrent.futures import ThreadPoolExecutor
+
+        stop = threading.Event()
+
+        def retry():
+            updates = {}
+            for i, due in pending:
+                delay = max(0.0, due - clock())
+                if wait is time.sleep:
+                    if stop.wait(delay):
+                        break
                 else:
-                    found, total = parse_listing(body, day, latest=source == "list")
-                if not total and day.weekday() < 5 and not audit:
-                    if attempt < len(plan):
-                        raise ListingError("Waiting for weekday announcement")
-                    for control in ("astro-ph", "hep-th"):
-                        _, n = parse_listing(get(f"https://arxiv.org/catchup/{control}/{day}?abs=True"), day)
-                        if n:
-                            raise ListingError("Unexpected empty weekday listing")
-                articles.update(found)
-                sources.add(source)
-                print(f"{label} entries={total} new={len(found)}", flush=True)
-                break
-            except Exception as exc:
-                detail = str(exc) if isinstance(exc, ListingError) else type(exc).__name__
-                print(f"{label} error={detail}", flush=True)
-        else:
-            raise ListingError("Could not verify a complete dated announcement") from None
-    print(f"ANNOUNCEMENT {day} sources={'+'.join(sorted(sources))} new={len(articles)}", flush=True)
-    return list(articles.values()), "+".join(sorted(sources))
+                    wait(delay)
+                updates[i] = fetch(i, 2)
+            return updates
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(retry)
+            try:
+                initial = merge()
+                if initial:
+                    prepare(initial)
+                results.update(future.result())
+            finally:
+                stop.set()
+
+    missing = [i for i, (papers, _) in results.items() if papers is None]
+    articles = merge()
+    if missing and (not articles or audit):
+        raise ListingError(f"Unverified announcement for categories {missing}")
+    sources = "+".join(sorted({s for _, s in results.values() if s}))
+    print(f"ANNOUNCEMENT {day} sources={sources} new={len(articles)} missing={missing}", flush=True)
+    return articles, sources, missing
 
 
 def enrich(paper):
@@ -274,7 +323,7 @@ def check_runtime(executor, client, corpus, day, audit_days):
     from zotero_arxiv_daily.construct_email import render_email
 
     prior = already_sent(day.isoformat())
-    papers, source = daily_papers(executor.config, day)
+    papers, source, missing = daily_papers(executor.config, day)
     if papers:
         paper = executor.reranker.rerank(papers, corpus)[0]
         enrich(paper)
@@ -297,7 +346,7 @@ def check_runtime(executor, client, corpus, day, audit_days):
             counts[other.isoformat()] = len(daily_papers(executor.config, other, audit=True)[0])
     return receipt("dry_run_ok", delivery_date=day.isoformat(), count=1,
                    zotero_count=len(corpus), announcement_count=len(papers), source=source,
-                   daily_counts=counts, local_ai_calls=client.calls, upstream_revision=UPSTREAM_REVISION,
+                   daily_counts=counts, unverified_categories=missing, local_ai_calls=client.calls, upstream_revision=UPSTREAM_REVISION,
                    smtp_attempted=False, prior_smtp_accepted=prior)
 
 
@@ -329,22 +378,36 @@ def run(check=False):
     corpus = fetch_corpus(executor)
     if check:
         return check_runtime(executor, client, corpus, day, audit_days)
-    papers, source = daily_papers(config, day)
-    if not papers and not config.executor.send_empty:
-        return receipt("no_papers", delivery_date=delivery_date, zotero_count=len(corpus),
-                       confirmed_empty=True, announcement_date=delivery_date, source=source, smtp_attempted=False)
-    if papers:
-        papers = executor.reranker.rerank(papers, corpus)[:config.executor.max_paper_num]
-        for index, paper in enumerate(papers, 1):
+    prepared = {}
+
+    def prepare(candidates):
+        ranked = executor.reranker.rerank(candidates, corpus)[:config.executor.max_paper_num]
+        for index, paper in enumerate(ranked, 1):
+            if paper.url in prepared:
+                cached = prepared[paper.url]
+                paper.tldr, paper.affiliations = cached.tldr, cached.affiliations
+                continue
             enrich(paper)
             paper.generate_tldr(client, config.llm)
             paper.generate_affiliations(client, config.llm)
-            logger.info("AI summary {}/{} complete", index, len(papers))
-        if client.failures or any(not p.tldr or p.tldr == p.abstract for p in papers):
-            raise RuntimeError("Local model failed; digest was not sent")
+            if client.failures or not paper.tldr or paper.tldr == paper.abstract:
+                raise RuntimeError("Local model failed; digest was not sent")
+            prepared[paper.url] = paper
+            logger.info("AI summary {}/{} complete", index, len(ranked))
+        return ranked
+
+    papers, source, missing = daily_papers(config, day, prepare=prepare)
+    if papers:
+        papers = prepare(papers)
     if datetime.now(BEIJING).date() != day:
         raise RuntimeError("Delivery date changed during processing")
-    return send_email(config, render_email(papers), delivery_date=delivery_date, count=len(papers))
+    html = render_email(papers) if papers else (
+        f"<h2>今日无新论文</h2><p>{delivery_date} 的订阅分类已复查，均无新增论文。</p>")
+    if missing:
+        warning = f"<p>分类 {', '.join(map(str, missing))} 重试后仍无法核实。本期仅列出已核实的论文。</p>"
+        html = html.replace("<body>", "<body>" + warning, 1) if "<body>" in html else html + warning
+    return send_email(config, html, delivery_date=delivery_date, count=len(papers),
+                      missing=missing, source=source)
 
 
 if __name__ == "__main__":
